@@ -10,6 +10,9 @@ import { z } from "zod";
 let currentSerialPort: SerialPort | null = null;
 let connectedClients: Set<WebSocket> = new Set();
 
+// Store the latest sensor data for HTTP polling
+let latestSensorData: any = null;
+
 export async function registerRoutes(app: Express): Promise<Server> {
   const httpServer = createServer(app);
 
@@ -19,6 +22,28 @@ export async function registerRoutes(app: Express): Promise<Server> {
   wss.on('connection', (ws) => {
     connectedClients.add(ws);
     console.log('Client connected to WebSocket');
+
+    // Send current connection status to the new client
+    if (currentSerialPort && currentSerialPort.isOpen) {
+      const status = {
+        type: 'connection',
+        data: { 
+          port: currentSerialPort.path, 
+          baudRate: currentSerialPort.baudRate, 
+          isConnected: true 
+        }
+      };
+      ws.send(JSON.stringify(status));
+    }
+
+    // Send latest sensor data to the new client
+    if (latestSensorData) {
+      const data = {
+        type: 'sensorData',
+        data: latestSensorData
+      };
+      ws.send(JSON.stringify(data));
+    }
 
     ws.on('close', () => {
       connectedClients.delete(ws);
@@ -58,7 +83,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  // Connect to Arduino
+  // Connect to Arduino via USB
   app.post("/api/connect", async (req, res) => {
     try {
       const { port, baudRate } = insertConnectionStatusSchema.parse(req.body);
@@ -125,6 +150,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
               ...sensorData,
               status
             });
+
+            // Store the latest data for HTTP polling
+            latestSensorData = reading;
 
             // Broadcast to WebSocket clients
             broadcastToClients({
@@ -219,8 +247,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Get latest sensor reading
   app.get("/api/sensor-readings/latest", async (req, res) => {
     try {
-      const reading = await storage.getLatestSensorReading();
-      res.json(reading);
+      if (latestSensorData) {
+        res.json(latestSensorData);
+      } else {
+        const reading = await storage.getLatestSensorReading();
+        res.json(reading);
+      }
     } catch (error) {
       res.status(500).json({ error: "Failed to fetch latest reading" });
     }
@@ -253,6 +285,42 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.json(readings);
     } catch (error) {
       res.status(500).json({ error: "Failed to fetch readings by date range" });
+    }
+  });
+
+  // Arduino posts data here over WiFi
+  app.post("/api/data",  async (req, res) => {
+    try {
+      const { mq7Value, temperature, vibration } = req.body;
+
+      if (mq7Value === undefined || temperature === undefined || vibration === undefined) {
+        return res.status(400).json({ error: "Missing fields" });
+      }
+
+      let status = "normal";
+      if (mq7Value > 50) status = "warning";
+      if (vibration) status = "alert";
+
+      const reading = await storage.createSensorReading({
+        mq7Value,
+        temperature,
+        vibration,
+        status,
+      });
+
+      // Store the latest data for HTTP polling
+      latestSensorData = reading;
+
+      // Broadcast to WebSocket clients
+      broadcastToClients({
+        type: "sensorData",
+        data: reading,
+      });
+
+      res.json({ success: true });
+    } catch (err) {
+      console.error("Wireless data error:", err);
+      res.status(500).json({ error: "Failed to process data" });
     }
   });
 
